@@ -80,7 +80,7 @@
   }
   .wl-search-clear.show { display: block; }
 
-  .wl-toolbar { display: flex; gap: 8px; margin-top: 10px; align-items: center; }
+  .wl-toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center; }
   .wl-toolbtn {
     background: var(--surface); border: 1px solid #313A63; color: var(--text); border-radius: 8px;
     padding: 8px 12px; font-size: 13px; cursor: pointer; font-family: 'Inter', sans-serif;
@@ -89,6 +89,9 @@
   .wl-toolbtn.on { border-color: var(--gold-dim); color: var(--gold); }
   .wl-toolbtn.clear { color: #D98B72; border-color: #5a3a30; display: none; margin-left: auto; }
   .wl-toolbtn.clear.show { display: flex; }
+  .wl-sortwrap { position: relative; display: inline-block; }
+  .wl-sortwrap .wl-toolbtn { pointer-events: none; }
+  .wl-sortwrap select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 16px; }
   .wl-badge { background: var(--gold); color: #1A1300; border-radius: 10px; font-size: 11px; font-weight: 600; padding: 1px 7px; }
 
   .wl-fpanel { display: none; background: var(--surface); border-radius: 10px; padding: 14px; margin-top: 10px; }
@@ -307,6 +310,17 @@
     <button class="wl-toolbtn" id="wl-filters-btn" onclick="wlToggleFilters()">
       <span id="wl-filters-arrow">▾</span> Filters <span class="wl-badge" id="wl-filters-badge" style="display:none">0</span>
     </button>
+    <div class="wl-sortwrap">
+      <button type="button" class="wl-toolbtn" tabindex="-1">⇅ Sort: <span id="wl-sort-label">Status</span></button>
+      <select id="wl-sort" aria-label="Sort titles" onchange="wlSetSort(this.value)">
+        <option value="recent">Recently added</option>
+        <option value="az">A to Z</option>
+        <option value="za">Z to A</option>
+        <option value="prio_desc">Priority: High to Low</option>
+        <option value="prio_asc">Priority: Low to High</option>
+        <option value="status">Watching status</option>
+      </select>
+    </div>
     <button class="wl-toolbtn clear" id="wl-clear-btn" onclick="wlClearAll()">✕ Clear all</button>
   </div>
   <div class="wl-active" id="wl-active"></div>
@@ -323,6 +337,7 @@
   const LS_HIDDEN = 'wl-hidden';         // [titleKey, ...] sheet rows hidden on this device
   const LS_PENDING = 'wl-pending-adds';  // items sent to the sheet but not yet seen in a sync
   const LS_CACHE = 'wl-sheet-cache';     // { rows: [...], syncedAt: ts }
+  const LS_SORT = 'wl-sort';             // selected sort mode
   const LS_RENAMED = 'wl-renamed';       // { oldTitleKey: true } old sheet rows hidden while a rename of a just-added title syncs
 
   let sheetItems = [];
@@ -333,8 +348,9 @@
   let editingId = null;
   let lastSynced = null;
   let searchQuery = '';
+  let sortMode = 'status';   // default: Watching first, then To watch
   let filtersOpen = false;
-  let filters = { status: ['to_watch'], type: [], platform: [], language: [], genre: [], priority: [] };
+  let filters = { status: ['watching', 'to_watch'], type: [], platform: [], language: [], genre: [], priority: [] };
 
   // ---------- helpers ----------
   function keyOf(title) { return (title || '').trim().toLowerCase(); }
@@ -468,6 +484,7 @@
           genre: obj.genre || '',
           priority: (obj.priority || 'medium').toLowerCase(),
           notes: obj.notes || '',
+          added: obj.added || '',
           status: (obj.status || 'to watch').toLowerCase().replace(/\s+/g, '_')
         });
       });
@@ -662,12 +679,15 @@
 
   // ---------- merged view ----------
   function getMergedItems() {
-    const visible = sheetItems.filter(i => !hidden.includes(keyOf(i.title)) && !renamedAway[keyOf(i.title)]);
-    const fromSheet = visible.map(i => {
+    const visible = sheetItems.map((i, idx) => ({ i, idx }))
+      .filter(({ i }) => !hidden.includes(keyOf(i.title)) && !renamedAway[keyOf(i.title)]);
+    const fromSheet = visible.map(({ i, idx }) => {
       const tKey = keyOf(i.title);
       const ov = overrides[tKey] || {};
       return normalizeRow({
         _id: 'sheet:' + tKey,
+        _seq: idx,
+        _ts: parseAdded(i.added),
         title: ov.title || i.title,
         language: ov.language !== undefined ? ov.language : i.language,
         platform: ov.platform !== undefined ? ov.platform : i.platform,
@@ -679,8 +699,50 @@
         kind: 'sheet'
       });
     });
-    const fromPending = pendingAdds.map(p => ({ ...normalizeRow(p), _id: 'pending:' + p.title, kind: 'pending' }));
+    const fromPending = pendingAdds.map((p, idx) => ({ ...normalizeRow(p), _id: 'pending:' + p.title, kind: 'pending',
+      _seq: sheetItems.length + (pendingAdds.length - idx), _ts: Number.MAX_SAFE_INTEGER - idx }));
     return [...fromPending, ...fromSheet];
+  }
+
+  // ---------- sorting ----------
+  // "Added" is written by the script as yyyy-mm-dd hh:mm:ss; anything else falls back to Date.parse, else 0 (unknown)
+  function parseAdded(s) {
+    const str = String(s || '').trim();
+    if (!str) return 0;
+    const m = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+    if (m) return Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
+    const d = Date.parse(str);
+    return isNaN(d) ? 0 : d;
+  }
+
+  const SORT_LABELS = { recent: 'Recent', az: 'A–Z', za: 'Z–A', prio_desc: 'Priority ↓', prio_asc: 'Priority ↑', status: 'Status' };
+
+  function updateSortLabel() {
+    document.getElementById('wl-sort-label').textContent = SORT_LABELS[sortMode] || SORT_LABELS.recent;
+  }
+  function wlSetSort(mode) {
+    sortMode = SORT_LABELS[mode] ? mode : 'status';
+    writeLS(LS_SORT, sortMode);
+    updateSortLabel();
+    render();
+  }
+
+  // Newest first: by the sheet's Added date; rows without a date follow, in sheet order (bottom = newer);
+  // items just added in the app (still syncing) always sit on top
+  function sortItems(list) {
+    const prioRank = i => (priorityRank[i.priority] ?? 1);
+    const statusRank = { watching: 0, to_watch: 1, watched: 2 };
+    const recent = (a, b) => ((b._ts || 0) - (a._ts || 0)) || ((b._seq || 0) - (a._seq || 0));
+    const byTitle = (a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base', numeric: true });
+    const cmps = {
+      recent,
+      az: (a, b) => byTitle(a, b) || recent(a, b),
+      za: (a, b) => byTitle(b, a) || recent(a, b),
+      prio_desc: (a, b) => prioRank(a) - prioRank(b) || recent(a, b),
+      prio_asc: (a, b) => prioRank(b) - prioRank(a) || recent(a, b),
+      status: (a, b) => (statusRank[a.status] ?? 1) - (statusRank[b.status] ?? 1) || prioRank(a) - prioRank(b) || recent(a, b)
+    };
+    return list.slice().sort(cmps[sortMode] || recent);
   }
 
   // ---------- search + multi-filters ----------
@@ -775,9 +837,7 @@
     document.getElementById('wl-settings-btn').textContent =
       !tmdbKey() ? '⚙ Set up movie details' : tmdbAuthBad ? '⚠ Check TMDB key' : '⚙ Movie details';
 
-    const list = all.filter(matchesFilters).sort((a, b) =>
-      (priorityRank[a.priority] ?? 1) - (priorityRank[b.priority] ?? 1)
-    );
+    const list = sortItems(all.filter(matchesFilters));
     enrichVisible(list);
     const loading = enrichQueue.length + enrichActive;
     document.getElementById('wl-result-count').textContent =
@@ -1380,6 +1440,10 @@
     overrides = readLS(LS_OVERRIDES, {});
     hidden = readLS(LS_HIDDEN, []);
     renamedAway = readLS(LS_RENAMED, {}) || {};
+    const savedSort = readLS(LS_SORT, 'status');
+    sortMode = SORT_LABELS[savedSort] ? savedSort : 'status';
+    document.getElementById('wl-sort').value = sortMode;
+    updateSortLabel();
     pendingAdds = readLS(LS_PENDING, []).map(normalizeRow);
     const cached = readLS(LS_CACHE, null);
     if (cached) { sheetItems = cached.rows.map(normalizeRow); lastSynced = cached.syncedAt; }
